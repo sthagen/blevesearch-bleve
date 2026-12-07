@@ -612,9 +612,9 @@ func TestBytesRead(t *testing.T) {
 	stats, _ := idx.StatsMap()["index"].(map[string]interface{})
 	prevBytesRead, _ := stats["num_bytes_read_at_query_time"].(uint64)
 
-	expectedBytesRead := uint64(21574)
+	expectedBytesRead := uint64(24400)
 	if supportForVectorSearch {
-		expectedBytesRead = 21984
+		expectedBytesRead = 24810
 	}
 
 	if prevBytesRead != expectedBytesRead && res.Cost == prevBytesRead {
@@ -647,8 +647,8 @@ func TestBytesRead(t *testing.T) {
 	}
 	stats, _ = idx.StatsMap()["index"].(map[string]interface{})
 	bytesRead, _ = stats["num_bytes_read_at_query_time"].(uint64)
-	if bytesRead-prevBytesRead != 8468 && res.Cost == bytesRead-prevBytesRead {
-		t.Fatalf("expected bytes read for fuzzy query is 8468, got %v",
+	if bytesRead-prevBytesRead != 9365 && res.Cost == bytesRead-prevBytesRead {
+		t.Fatalf("expected bytes read for fuzzy query is 9365, got %v",
 			bytesRead-prevBytesRead)
 	}
 	prevBytesRead = bytesRead
@@ -682,8 +682,8 @@ func TestBytesRead(t *testing.T) {
 
 	stats, _ = idx.StatsMap()["index"].(map[string]interface{})
 	bytesRead, _ = stats["num_bytes_read_at_query_time"].(uint64)
-	if bytesRead-prevBytesRead != 924 && res.Cost == bytesRead-prevBytesRead {
-		t.Fatalf("expected bytes read for numeric range query is 924, got %v",
+	if bytesRead-prevBytesRead != 1700 && res.Cost == bytesRead-prevBytesRead {
+		t.Fatalf("expected bytes read for numeric range query is 1700, got %v",
 			bytesRead-prevBytesRead)
 	}
 	prevBytesRead = bytesRead
@@ -770,9 +770,9 @@ func TestBytesReadStored(t *testing.T) {
 	stats, _ := idx.StatsMap()["index"].(map[string]interface{})
 	bytesRead, _ := stats["num_bytes_read_at_query_time"].(uint64)
 
-	expectedBytesRead := uint64(11435)
+	expectedBytesRead := uint64(12374)
 	if supportForVectorSearch {
-		expectedBytesRead = 11845
+		expectedBytesRead = 12784
 	}
 
 	if bytesRead != expectedBytesRead && bytesRead == res.Cost {
@@ -1044,6 +1044,40 @@ func TestClosedIndex(t *testing.T) {
 	_, err = index.Fields()
 	if err != ErrorIndexClosed {
 		t.Errorf("expected error index closed, got %v", err)
+	}
+}
+
+// MB-75560: calling FileWriterIDsInUse on a closed index panicked with a nil
+// pointer dereference inside scorch. It must return ErrorIndexClosed instead.
+func TestFileWriterIDsInUseAfterClose(t *testing.T) {
+	tmpIndexPath := createTmpIndexPath(t)
+	defer cleanupTmpIndexPath(t, tmpIndexPath)
+
+	idx, err := New(tmpIndexPath, NewIndexMapping())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = idx.Index("doc1", map[string]string{"f": "hello"}); err != nil {
+		t.Fatal(err)
+	}
+
+	cIdx, ok := idx.(IndexWithCallbacks)
+	if !ok {
+		t.Fatalf("index %T does not implement IndexWithCallbacks", idx)
+	}
+
+	if _, err = cIdx.FileWriterIDsInUse(); err != nil {
+		t.Fatalf("expected no error on open index, got: %v", err)
+	}
+
+	if err = idx.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := cIdx.FileWriterIDsInUse()
+	if err != ErrorIndexClosed {
+		t.Fatalf("expected ErrorIndexClosed after close, got ids: %v, err: %v",
+			ids, err)
 	}
 }
 

@@ -94,6 +94,9 @@ type Scorch struct {
 
 	forceMergeRequestCh chan *mergerCtrl
 
+	// asks the persister to remove old snapshots and files
+	purgeRequestCh chan struct{}
+
 	segPlugin SegmentPlugin
 
 	spatialPlugin index.SpatialAnalyzerPlugin
@@ -192,6 +195,7 @@ func NewScorch(storeName string,
 		closeCh:              make(chan struct{}),
 		ineligibleForRemoval: map[string]bool{},
 		forceMergeRequestCh:  make(chan *mergerCtrl, 1),
+		purgeRequestCh:       make(chan struct{}, 1),
 		segPlugin:            defaultSegmentPlugin,
 		copyScheduled:        map[string]int{},
 		segmentConfig:        make(map[string]interface{}),
@@ -428,6 +432,7 @@ func (s *Scorch) openBolt() error {
 	s.persisterNotifier = make(chan *epochWatcher, 1)
 	s.closeCh = make(chan struct{})
 	s.forceMergeRequestCh = make(chan *mergerCtrl, 1)
+	s.purgeRequestCh = make(chan struct{}, 1)
 
 	if !s.readOnly && s.path != "" {
 		err := s.removeOldZapFiles() // Before persister or merger create any new files.
@@ -1337,8 +1342,21 @@ func (s *Scorch) updateBolt(fieldInfo map[string]*index.UpdateFieldInfo, mapping
 // returns the set of file callback writer ids in use by all of the segments and boltdb
 func (s *Scorch) FileWriterIDsInUse() (map[string]struct{}, error) {
 	s.rootLock.RLock()
+	defer s.rootLock.RUnlock()
+
+	// Close() sets root and rootBolt to nil under rootLock, so a nil root
+	// means the index has been closed.
+	if s.root == nil || s.rootBolt == nil {
+		return nil, ErrClosed
+	}
+
 	keyMap := make(map[string]struct{})
 	for _, segmentSnapShot := range s.root.segment {
+		// in-memory segments are not on disk yet and get the latest writer
+		// id when persisted, so only persisted ones are reported
+		if _, ok := segmentSnapShot.segment.(segment.PersistedSegment); !ok {
+			continue
+		}
 		if seg, ok := segmentSnapShot.segment.(segment.SegmentWithCallbacks); ok {
 			keyMap[seg.CallbackId()] = struct{}{}
 		}
@@ -1362,7 +1380,6 @@ func (s *Scorch) FileWriterIDsInUse() (map[string]struct{}, error) {
 	for k, _ := range boltKeys {
 		keyMap[k] = struct{}{}
 	}
-	s.rootLock.RUnlock()
 
 	return keyMap, nil
 }
@@ -1492,6 +1509,14 @@ func (s *Scorch) DropFileWriterIDs(ids map[string]struct{}) error {
 		return err
 	}
 
+	// rollback snapshots still reference files that may be under the dropped
+	// ids; wait for them to be removed along with the merged root files
+	oldFiles, err := s.oldZapFiles()
+	if err != nil {
+		return err
+	}
+	filePaths = append(filePaths, oldFiles...)
+
 	// wait for files to be cleaned up by persister
 	err = s.waitTillFileCleanup(filePaths)
 	if err != nil {
@@ -1499,6 +1524,32 @@ func (s *Scorch) DropFileWriterIDs(ids map[string]struct{}) error {
 	}
 
 	return nil
+}
+
+// returns the zap files referenced by persisted snapshots but not by the root
+func (s *Scorch) oldZapFiles() ([]string, error) {
+	fileNames, err := s.loadZapFileNames()
+	if err != nil {
+		return nil, err
+	}
+
+	s.rootLock.RLock()
+	if s.root == nil {
+		s.rootLock.RUnlock()
+		return nil, segment.ErrClosed
+	}
+	for _, ss := range s.root.segment {
+		if seg, ok := ss.segment.(segment.PersistedSegment); ok {
+			delete(fileNames, filepath.Base(seg.Path()))
+		}
+	}
+	s.rootLock.RUnlock()
+
+	rv := make([]string, 0, len(fileNames))
+	for fileName := range fileNames {
+		rv = append(rv, fileName)
+	}
+	return rv, nil
 }
 
 // waitTillFileCleanup blocks until the given files are cleaned up by the persister or merger or
@@ -1537,9 +1588,14 @@ func (s *Scorch) waitTillFileCleanup(filePaths []string) error {
 
 	timeout := time.After(5 * time.Minute)
 
+	// the persister only purges on its own schedule, which may not come
+	// on an idle index, so ask it to purge on every check
+	s.requestPurge()
+
 	for {
 		select {
 		case <-ticker.C:
+			s.requestPurge()
 			present, err := filesPresent()
 			if err != nil || !present {
 				return err
